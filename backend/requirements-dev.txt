@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Test tooling; keep these out of the production dependency set.
+pytest
+httpx

@@ -1,7 +1,8 @@
-
 from fastapi import FastAPI
 
 from app.api.auth import router as auth_router
+from app.api.transactions import router as transactions_router
+from app.api.payments import router as payments_router
 
 
 app = FastAPI(
@@ -11,8 +12,10 @@ app = FastAPI(
 )
 
 
-# Register authentication routes
+# Register API routers
 app.include_router(auth_router)
+app.include_router(transactions_router)
+app.include_router(payments_router)
 
 
 @app.get("/")

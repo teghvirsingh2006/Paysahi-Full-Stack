@@ -13,11 +13,17 @@ from app.core.security import create_access_token
 from app.database.connection import get_db
 from app.main import app
 from app.models.bank_account import BankAccount
+from app.models.case import Case
+from app.models.case_event import CaseEvent
 from app.models.payment_event import PaymentEvent
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.transaction import TransactionCreate
 from app.services.transaction_service import create_transaction
+from app.models.case import Case
+from app.models.case_event import CaseEvent
+from app.services.payment_processing_service import process_payment
+from app.services.payment_simulator import PaymentOutcome
 
 
 @pytest.fixture
@@ -34,7 +40,7 @@ def api_context() -> Iterator[tuple[TestClient, Session]]:
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
-    for model in (User, BankAccount, Transaction, PaymentEvent):
+    for model in (User, BankAccount, Transaction, PaymentEvent, Case, CaseEvent):
         model.__table__.create(bind=engine)
 
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
@@ -61,7 +67,7 @@ def api_context() -> Iterator[tuple[TestClient, Session]]:
         else:
             app.dependency_overrides[get_db] = previous_override
 
-        for model in (PaymentEvent, Transaction, BankAccount, User):
+        for model in (CaseEvent, Case, PaymentEvent, Transaction, BankAccount, User):
             model.__table__.drop(bind=engine)
         engine.dispose()
 
@@ -186,6 +192,16 @@ def test_simulate_failed_payment(
         "SIM-003",
     }
 
+    recovery_case = db.query(Case).filter_by(
+        transaction_id=transaction.id
+    ).one()
+    assert recovery_case.recovery_status == "OPEN"
+    assert recovery_case.retry_count == 0
+    assert db.query(CaseEvent).filter_by(
+        case_id=recovery_case.id,
+        event_type="RECOVERY_CASE_CREATED",
+    ).count() == 1
+
 
 def test_simulate_rejects_invalid_outcome(
     api_context: tuple[TestClient, Session],
@@ -299,6 +315,16 @@ def test_resolve_pending_payment_to_failed(
     assert response.json()["outcome"] == "FAILED"
     assert response.json()["transaction"]["status"] == "FAILED"
 
+    recovery_case = db.query(Case).filter_by(
+        transaction_id=transaction.id
+    ).one()
+    assert recovery_case.recovery_status == "OPEN"
+    assert recovery_case.retry_count == 0
+    assert db.query(CaseEvent).filter_by(
+        case_id=recovery_case.id,
+        event_type="RECOVERY_CASE_CREATED",
+    ).count() == 1
+
 
 def test_resolve_rejects_non_pending_transaction(
     api_context: tuple[TestClient, Session],
@@ -394,3 +420,199 @@ def test_simulation_event_failure_rolls_back_processing(
         .count()
         == 1
     )
+
+def _create_api_recovery_case(
+    db: Session,
+    user: User,
+    account: BankAccount,
+) -> Case:
+    """Create a failed payment and return its recovery case."""
+
+    transaction = _create_transaction(
+        db,
+        user,
+        account,
+        key=f"recovery-{user.id}-{account.id}",
+    )
+
+    process_payment(
+        db,
+        user_id=user.id,
+        transaction_id=transaction.id,
+        outcome=PaymentOutcome.FAILED,
+    )
+
+    return db.query(Case).filter_by(
+        transaction_id=transaction.id
+    ).one()
+
+
+def test_list_recovery_cases(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, db = api_context
+    user = _create_user(db, "owner@example.com")
+    account = _create_account(db, user)
+    recovery_case = _create_api_recovery_case(db, user, account)
+
+    response = client.get(
+        "/recovery/cases",
+        headers=_headers(user),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert body["items"][0]["id"] == recovery_case.id
+    assert body["items"][0]["recovery_status"] == "OPEN"
+
+
+def test_get_recovery_case_and_events(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, db = api_context
+    user = _create_user(db, "owner@example.com")
+    account = _create_account(db, user)
+    recovery_case = _create_api_recovery_case(db, user, account)
+
+    case_response = client.get(
+        f"/recovery/cases/{recovery_case.id}",
+        headers=_headers(user),
+    )
+
+    events_response = client.get(
+        f"/recovery/cases/{recovery_case.id}/events",
+        headers=_headers(user),
+    )
+
+    assert case_response.status_code == 200
+    assert case_response.json()["id"] == recovery_case.id
+
+    assert events_response.status_code == 200
+    assert events_response.json()[0]["event_type"] == "RECOVERY_CASE_CREATED"
+
+
+def test_recovery_api_successful_retry(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, db = api_context
+    user = _create_user(db, "owner@example.com")
+    account = _create_account(db, user)
+    recovery_case = _create_api_recovery_case(db, user, account)
+
+    response = client.post(
+        f"/recovery/cases/{recovery_case.id}/retry",
+        json={"outcome": "SUCCESS"},
+        headers=_headers(user),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "SUCCESS"
+    assert body["recovery_case"]["recovery_status"] == "RECOVERED"
+    assert body["recovery_case"]["retry_count"] == 1
+    assert body["is_simulation"] is True
+
+
+def test_recovery_api_failed_retry(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, db = api_context
+    user = _create_user(db, "owner@example.com")
+    account = _create_account(db, user)
+    recovery_case = _create_api_recovery_case(db, user, account)
+
+    response = client.post(
+        f"/recovery/cases/{recovery_case.id}/retry",
+        json={"outcome": "FAILED"},
+        headers=_headers(user),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "FAILED"
+    assert body["recovery_case"]["recovery_status"] == "OPEN"
+    assert body["recovery_case"]["retry_count"] == 1
+
+
+def test_other_user_cannot_access_recovery_case(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, db = api_context
+    owner = _create_user(db, "owner@example.com")
+    other = _create_user(db, "other@example.com")
+    account = _create_account(db, owner)
+    recovery_case = _create_api_recovery_case(db, owner, account)
+
+    response = client.get(
+        f"/recovery/cases/{recovery_case.id}",
+        headers=_headers(other),
+    )
+
+    assert response.status_code == 404
+
+
+def test_other_user_cannot_retry_recovery_case(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, db = api_context
+    owner = _create_user(db, "owner@example.com")
+    other = _create_user(db, "other@example.com")
+    account = _create_account(db, owner)
+    recovery_case = _create_api_recovery_case(db, owner, account)
+
+    response = client.post(
+        f"/recovery/cases/{recovery_case.id}/retry",
+        json={"outcome": "SUCCESS"},
+        headers=_headers(other),
+    )
+
+    assert response.status_code == 404
+    db.refresh(recovery_case)
+    assert recovery_case.retry_count == 0
+
+
+def test_recovery_routes_require_authentication(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, _ = api_context
+
+    responses = [
+        client.get("/recovery/cases"),
+        client.get("/recovery/cases/1"),
+        client.get("/recovery/cases/1/events"),
+        client.post(
+            "/recovery/cases/1/retry",
+            json={"outcome": "SUCCESS"},
+        ),
+    ]
+
+    assert all(response.status_code == 401 for response in responses)
+
+
+def test_recovery_api_rejects_fourth_retry(
+    api_context: tuple[TestClient, Session],
+) -> None:
+    client, db = api_context
+    user = _create_user(db, "owner@example.com")
+    account = _create_account(db, user)
+    recovery_case = _create_api_recovery_case(db, user, account)
+
+    for _ in range(3):
+        response = client.post(
+            f"/recovery/cases/{recovery_case.id}/retry",
+            json={"outcome": "FAILED"},
+            headers=_headers(user),
+        )
+        assert response.status_code == 200
+
+    fourth = client.post(
+        f"/recovery/cases/{recovery_case.id}/retry",
+        json={"outcome": "SUCCESS"},
+        headers=_headers(user),
+    )
+
+    assert fourth.status_code == 409
+    db.refresh(recovery_case)
+    assert recovery_case.retry_count == 3
+    assert recovery_case.recovery_status == "EXHAUSTED"

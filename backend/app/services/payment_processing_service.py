@@ -1,10 +1,13 @@
 ﻿"""Coordinate simulated payment outcomes with the transaction database."""
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from app.models.case import Case
+from app.models.case_event import CaseEvent
 from app.models.payment_event import PaymentEvent
 from app.models.transaction import Transaction
 from app.services.payment_simulator import (
@@ -105,6 +108,42 @@ def _record_payment_event(
     )
 
 
+def _create_recovery_case(
+    db: Session,
+    *,
+    transaction: Transaction,
+    simulation: PaymentSimulationResult,
+) -> Case:
+    """Create a recovery case and its initial event for a failed payment."""
+
+    now = datetime.now(timezone.utc)
+
+    recovery_case = Case(
+        transaction_id=transaction.id,
+        due_date=now + timedelta(hours=24),
+        recovery_status="OPEN",
+        retry_count=0,
+    )
+    db.add(recovery_case)
+    db.flush()
+
+    db.add(
+        CaseEvent(
+            case_id=recovery_case.id,
+            event_type="RECOVERY_CASE_CREATED",
+            description="Recovery case automatically created after payment failure.",
+            event_metadata={
+                "simulation": True,
+                "response_code": simulation.response_code,
+                "failure_reason": simulation.response_message,
+                "retry_limit": 3,
+            },
+        )
+    )
+
+    return recovery_case
+
+
 def process_payment(
     db: Session,
     *,
@@ -166,6 +205,13 @@ def process_payment(
             },
         )
 
+        if simulation.outcome == PaymentOutcome.FAILED:
+            _create_recovery_case(
+                db,
+                transaction=transaction,
+                simulation=simulation,
+            )
+
         db.commit()
         db.refresh(transaction)
 
@@ -224,6 +270,13 @@ def resolve_pending_payment(
                 "response_delay_ms": simulation.response_delay_ms,
             },
         )
+
+        if simulation.outcome == PaymentOutcome.FAILED:
+            _create_recovery_case(
+                db,
+                transaction=transaction,
+                simulation=simulation,
+            )
 
         db.commit()
         db.refresh(transaction)
